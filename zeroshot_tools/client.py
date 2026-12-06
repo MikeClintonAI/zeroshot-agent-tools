@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import urllib.error
 import urllib.request
 import uuid
@@ -178,9 +179,23 @@ class ZeroShotClient:
                         "payment_required": challenge,
                         "idempotency_key": key,
                     }
-                # Safety guard: validate payment terms before signing (default max $0.05 = 50,000 USDC micro-units)
+                # Safety guard: validate amount, network (required), asset (USDC), and payTo
+                # before invoking signer, and pass ONLY the single validated term.
                 max_micros = int(os.environ.get("ZEROSHOT_MAX_PAYMENT_MICROS", "50000"))
-                allowed_nets = set(os.environ.get("ZEROSHOT_ALLOWED_NETWORKS", "eip155:8453,eip155:84532").split(","))
+                allowed_nets = {
+                    n.strip()
+                    for n in os.environ.get("ZEROSHOT_ALLOWED_NETWORKS", "eip155:8453,eip155:84532").split(",")
+                    if n.strip()
+                }
+                allowed_assets = {
+                    a.strip().lower()
+                    for a in os.environ.get(
+                        "ZEROSHOT_ALLOWED_ASSETS",
+                        "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913,0x036cbd53842c5426634e7929541ec2318f3dcf7e",
+                    ).split(",")
+                    if a.strip()
+                }
+                expected_pay_to = os.environ.get("ZEROSHOT_EXPECTED_PAYTO", "").strip().lower()
                 accepts = challenge.get("accepts") if isinstance(challenge, dict) else None
                 if not isinstance(accepts, list) or not accepts:
                     raise ValueError("x402 safety guard: challenge missing accepts[] terms")
@@ -189,9 +204,19 @@ class ZeroShotClient:
                 if raw_amt <= 0 or raw_amt > max_micros:
                     raise ValueError(f"x402 safety guard: requested amount {raw_amt} exceeds max {max_micros} micro-units")
                 net = term.get("network")
-                if net and net not in allowed_nets:
-                    raise ValueError(f"x402 safety guard: network {net} is not in allowed_nets")
-                signature = x402_signer(challenge)
+                if not net or net not in allowed_nets:
+                    raise ValueError(f"x402 safety guard: missing or disallowed network {net!r}")
+                asset = str(term.get("asset") or "").strip().lower()
+                if not asset or asset not in allowed_assets:
+                    raise ValueError(f"x402 safety guard: missing or disallowed asset {asset!r}")
+                pay_to = str(term.get("payTo") or "").strip().lower()
+                if not re.fullmatch(r"0x[0-9a-f]{40}", pay_to):
+                    raise ValueError(f"x402 safety guard: invalid payTo address {pay_to!r}")
+                if expected_pay_to and pay_to != expected_pay_to:
+                    raise ValueError(f"x402 safety guard: payTo {pay_to} does not match expected {expected_pay_to}")
+                validated_challenge = dict(challenge)
+                validated_challenge["accepts"] = [term]
+                signature = x402_signer(validated_challenge)
                 retry = urllib.request.Request(
                     f"{self.base_url}/v1/agent/transform",
                     data=body,
