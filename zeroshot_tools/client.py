@@ -1,0 +1,204 @@
+"""Zero-dependency HTTP & MCP Streamable HTTP (2026-07-28) client for ZeroShot."""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import urllib.error
+import urllib.request
+import uuid
+from typing import Any, Callable
+
+DEFAULT_API_BASE = "https://api.zeroshot.now"
+MCP_PROTOCOL_VERSION = "2026-07-28"
+
+
+def _parse_mcp_response(raw: str, content_type: str = "") -> dict[str, Any]:
+    trimmed = raw.strip()
+    if (
+        "text/event-stream" in content_type
+        or trimmed.startswith("event:")
+        or trimmed.startswith("data:")
+    ):
+        lines = [
+            line[5:].strip()
+            for line in trimmed.splitlines()
+            if line.startswith("data:") and line[5:].strip()
+        ]
+        if not lines:
+            raise ValueError(f"Empty SSE response from MCP endpoint: {trimmed[:200]}")
+        return json.loads(lines[-1])
+    return json.loads(trimmed)
+
+
+class ZeroShotClient:
+    """Stateless client calling ZeroShot MCP and REST endpoints at https://api.zeroshot.now."""
+
+    def __init__(
+        self,
+        base_url: str | None = None,
+        bearer_token: str | None = None,
+        timeout: float = 20.0,
+    ) -> None:
+        self.base_url = (
+            base_url or os.environ.get("ZEROSHOT_API_BASE") or DEFAULT_API_BASE
+        ).rstrip("/")
+        self.bearer_token = bearer_token or os.environ.get("ZEROSHOT_API_TOKEN")
+        self.timeout = timeout
+        self._rpc_id = 1
+
+    def _headers(self, extra: dict[str, str] | None = None) -> dict[str, str]:
+        headers = {
+            "Content-Type": "application/json",
+            "User-Agent": "zeroshot-agent-tools/1.0.0",
+        }
+        if self.bearer_token:
+            headers["Authorization"] = f"Bearer {self.bearer_token}"
+        if extra:
+            headers.update(extra)
+        return headers
+
+    def call_mcp_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        """Invoke a tool on https://api.zeroshot.now/mcp using MCP 2026-07-28 stateless envelope."""
+        payload = json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": self._rpc_id,
+                "method": "tools/call",
+                "params": {
+                    "name": name,
+                    "arguments": arguments,
+                    "_meta": {
+                        "io.modelcontextprotocol/protocolVersion": MCP_PROTOCOL_VERSION,
+                        "io.modelcontextprotocol/clientCapabilities": {},
+                        "io.modelcontextprotocol/clientInfo": {
+                            "name": "zeroshot-agent-tools",
+                            "version": "1.0.0",
+                        },
+                    },
+                },
+            }
+        ).encode("utf-8")
+        self._rpc_id += 1
+
+        req = urllib.request.Request(
+            f"{self.base_url}/mcp",
+            data=payload,
+            method="POST",
+            headers=self._headers(
+                {
+                    "Accept": "application/json, text/event-stream",
+                    "MCP-Protocol-Version": MCP_PROTOCOL_VERSION,
+                    "Mcp-Method": "tools/call",
+                    "Mcp-Name": name,
+                }
+            ),
+        )
+        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            raw = resp.read().decode("utf-8")
+            rpc = _parse_mcp_response(raw, resp.headers.get("Content-Type", ""))
+            if rpc.get("error"):
+                raise RuntimeError(f"ZeroShot MCP error: {rpc['error']}")
+            result = rpc.get("result", {})
+            if isinstance(result, dict) and "structuredContent" in result:
+                return result["structuredContent"]
+            content = result.get("content", []) if isinstance(result, dict) else []
+            for item in content:
+                if item.get("type") == "text" and item.get("text"):
+                    try:
+                        return json.loads(item["text"])
+                    except json.JSONDecodeError:
+                        return {"text": item["text"]}
+            return result
+
+    def audit_draft(
+        self, text: str, channel: str | None = None, audience: str | None = None
+    ) -> dict[str, Any]:
+        """Free zero-auth AI-slop, tone-risk, and clarity audit."""
+        args: dict[str, Any] = {"text": text}
+        if channel:
+            args["channel"] = channel
+        if audience:
+            args["audience"] = audience
+        return self.call_mcp_tool("audit_draft", args)
+
+    def verify_fidelity(self, original: str, rewritten: str) -> dict[str, Any]:
+        """Free zero-auth deterministic fact-preservation diff."""
+        return self.call_mcp_tool(
+            "verify_fidelity", {"original": original, "rewritten": rewritten}
+        )
+
+    def suggest_lenses(self, text: str) -> dict[str, Any]:
+        """Free zero-auth smart lens recommender."""
+        return self.call_mcp_tool("suggest_lenses", {"text": text})
+
+    def search_lenses(self, query: str, limit: int = 8) -> dict[str, Any]:
+        """Free zero-auth semantic vector search across all 996 lenses."""
+        return self.call_mcp_tool("search_lenses", {"query": query, "limit": limit})
+
+    def transform_text(
+        self,
+        text: str,
+        lens_id: str,
+        x402_signer: Callable[[dict[str, Any]], str] | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Rewrite text via POST /v1/agent/transform (Bearer credits or x402 v2 USDC)."""
+        key = idempotency_key or f"zs-{uuid.uuid4()}"
+        body = json.dumps({"text": text, "lensId": lens_id}).encode("utf-8")
+        req = urllib.request.Request(
+            f"{self.base_url}/v1/agent/transform",
+            data=body,
+            method="POST",
+            headers=self._headers({"Idempotency-Key": key}),
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                return {
+                    "status": resp.status,
+                    "ok": True,
+                    "data": json.loads(resp.read().decode("utf-8")),
+                    "cost_usd": resp.headers.get("X-ZeroShot-Cost-Usd"),
+                    "fidelity_passed": resp.headers.get("X-ZeroShot-Fidelity-Passed"),
+                }
+        except urllib.error.HTTPError as err:
+            raw = err.read().decode("utf-8", errors="replace")
+            if err.code == 402:
+                header = err.headers.get("PAYMENT-REQUIRED")
+                challenge = (
+                    json.loads(base64.b64decode(header).decode("utf-8"))
+                    if header
+                    else json.loads(raw)
+                )
+                if x402_signer is None:
+                    return {
+                        "status": 402,
+                        "ok": False,
+                        "payment_required": challenge,
+                        "idempotency_key": key,
+                    }
+                signature = x402_signer(challenge)
+                retry = urllib.request.Request(
+                    f"{self.base_url}/v1/agent/transform",
+                    data=body,
+                    method="POST",
+                    headers=self._headers(
+                        {"Idempotency-Key": key, "PAYMENT-SIGNATURE": signature}
+                    ),
+                )
+                with urllib.request.urlopen(retry, timeout=self.timeout) as resp2:
+                    return {
+                        "status": resp2.status,
+                        "ok": True,
+                        "data": json.loads(resp2.read().decode("utf-8")),
+                        "payment_response": resp2.headers.get("PAYMENT-RESPONSE"),
+                        "cost_usd": resp2.headers.get("X-ZeroShot-Cost-Usd"),
+                        "tx_hash": resp2.headers.get("X-ZeroShot-Tx-Hash"),
+                        "fidelity_passed": resp2.headers.get("X-ZeroShot-Fidelity-Passed"),
+                    }
+            try:
+                parsed = json.loads(raw)
+            except json.JSONDecodeError:
+                parsed = {"raw": raw}
+            return {"status": err.code, "ok": False, "error": parsed}

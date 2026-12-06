@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "zeroshot-agent-tools"
+version = "1.0.0"
+description = "Zero-dependency Python & TypeScript adapters for ZeroShot AI writing lenses, free AI-slop auditing, deterministic fact-fidelity checking, and x402 v2 transforms across LangChain, CrewAI, OpenAI Agents SDK, PydanticAI, LlamaIndex, and Cloudflare Agents."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+authors = [{ name = "ZeroShot", email = "hello@zeroshot.now" }]
+keywords = ["mcp", "x402", "langchain", "crewai", "pydantic-ai", "openai-agents", "llamaindex", "ai-writing"]
+dependencies = []
+
+[project.optional-dependencies]
+langchain = ["langchain-core>=0.3.0"]
+crewai = ["crewai>=0.80.0"]
+openai-agents = ["openai-agents>=0.0.10"]
+pydantic-ai = ["pydantic-ai>=0.0.20"]
+llamaindex = ["llama-index-core>=0.11.0"]
+
+[project.scripts]
+zeroshot-tools = "zeroshot_tools.cli:main"
+
+[project.urls]
+Homepage = "https://zeroshot.now"
+Repository = "https://github.com/MikeClintonAI/zeroshot-agent-tools"
+Documentation = "https://zeroshot.now/openapi.json"
+
+[tool.setuptools.packages.find]
+include = ["zeroshot_tools*"]
